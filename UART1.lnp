@@ -1,0 +1,9 @@
+"main.obj",
+"Key.obj",
+"Font.obj",
+"IIC.obj",
+"OLED.obj",
+"Global.obj" 
+TO "UART1" 
+RAMSIZE(256) 
+DISABLEWARNING (16) 

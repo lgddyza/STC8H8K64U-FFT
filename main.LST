@@ -1,0 +1,522 @@
+C51 COMPILER V9.54   MAIN                                                                  02/06/2026 20:50:30 PAGE 1   
+
+
+C51 COMPILER V9.54, COMPILATION OF MODULE MAIN
+OBJECT MODULE PLACED IN main.OBJ
+COMPILER INVOKED BY: C:\Keil_v5\C51\BIN\C51.EXE main.c LARGE OPTIMIZE(0,SPEED) BROWSE INCDIR(..\A机;..\音频分析仪;.\Hard
+                    -ware;.\System) DEBUG OBJECTEXTEND TABS(2)
+
+line level    source
+
+   1          #include <STC8.h>
+   2          #include <OLED.h>
+   3          #include <intrins.h>
+   4          #include <math.h>
+   5          #include <Keys.h>
+   6          
+   7          #define N 256              // 256点FFT
+   8          #define PI 3.141592653589793f
+   9          #define SAMPLING_RATE 10000.0f
+  10          
+  11          sbit LED_R  = P7^0;
+  12          sbit LED_G  = P7^1;
+  13          sbit LED_B  = P7^2;
+  14          
+  15          // 使用分离的数组存储实部和虚部
+  16          unsigned char adc_buffer[N];  // ADC采样缓存
+  17          unsigned int adc_index = 0;   // 采样索引
+  18          unsigned char fft_ready = 0;  // FFT就绪标志
+  19          
+  20          unsigned char Search_Freq = N/3;
+  21          
+  22          // FFT数据 - 实部和虚部分开存储
+  23          float fft_real[N];
+  24          float fft_imag[N];
+  25          
+  26          // 最大幅度频率
+  27          unsigned int max_power_freq = 0;
+  28          unsigned int max_power = 0;
+  29          
+  30          unsigned char fresh=0;
+  31          
+  32          #define WINDOW_SIZE 15        // 频率窗大小
+  33          #define HYSTERESIS_WINDOW_SIZE 8  // 滞回判断窗口大小
+  34          #define MUSIC_THRESHOLD_HIGH 600  // 滞回阈值高
+  35          #define MUSIC_THRESHOLD_LOW 400   // 滞回阈值低
+  36          #define ENERGY_WINDOW_SIZE 3  // 能量窗大小
+  37          #define MUSIC_RATIO 0.95f      // 音乐判断比例(90%)
+  38          #define QUIET_THRESHOLD 100   // 安静阈值
+  39          
+  40          unsigned int freq_window[WINDOW_SIZE];  // 频率历史窗
+  41          unsigned int hysteresis_window[HYSTERESIS_WINDOW_SIZE];  // 滞回判断窗
+  42          unsigned int energy_window[ENERGY_WINDOW_SIZE];  // 能量历史窗
+  43          unsigned int window_index = 0;           // 频率窗索引
+  44          unsigned int hys_window_index = 0;       // 滞回窗索引
+  45          unsigned int energy_window_index = 0;    // 能量窗索引
+  46          unsigned int high_freq_count = 0;        // 高频计数
+  47          bit is_music = 0;                       // 音乐标志
+  48          bit is_quiet = 0;                       // 安静标志
+  49          bit hys_state = 0;                      // 滞回状态：0=语音，1=音乐
+  50          
+  51          unsigned char Key_Val,Key_Old,Key_Up;//按键专用变量
+  52          unsigned char Key_Down=0;
+  53          unsigned int Key_Slow_Down=0;//子函数减速变量
+  54          
+C51 COMPILER V9.54   MAIN                                                                  02/06/2026 20:50:30 PAGE 2   
+
+  55          unsigned int freq_s;
+  56          
+  57          /* ================= 延时函数 ================= */
+  58          void Delay100ms(void) {
+  59   1          unsigned char i, j, k;
+  60   1          _nop_(); _nop_();
+  61   1          i = 16; j = 146; k = 177;
+  62   1          do { do { while(--k); } while(--j); } while(--i);
+  63   1      }
+  64          
+  65          void Delay1ms(void) {
+  66   1          unsigned char i, j;
+  67   1          _nop_(); _nop_();
+  68   1          i = 22; j = 128;
+  69   1          do { while(--j); } while(--i);
+  70   1      }
+  71          
+  72          /* ================= ADC初始化 ================= */
+  73          void ADC_Init(void) {  
+  74   1          P1M0 = 0x00;
+  75   1          P1M1 = 0x01;        // P1.0作为ADC输入
+  76   1          ADC_CONTR = 0x80;   // 开启ADC电源
+  77   1          ADCCFG = 0x0F;      // ADC时钟
+  78   1          EADC = 0;           // 关闭ADC中断
+  79   1      }
+  80          
+  81          /* ================= ADC采样 ================= */
+  82          unsigned char Get_ADCResult(void) {  
+  83   1          ADC_CONTR |= 0x40;        // 启动AD转换
+  84   1          while((ADC_CONTR & 0x20) == 0);  // 等待转换完成
+  85   1          ADC_CONTR &= 0xBF;        // 关闭AD转换
+  86   1          ADC_CONTR &= 0xDF;        // 清除标志
+  87   1          return ADC_RES;           // 返回8位结果
+  88   1      }
+  89          
+  90          /* ================= 定时器0中断 ================= */
+  91          void Timer0_Isr(void) interrupt 1 {
+  92   1          if(adc_index < N) {
+  93   2              adc_buffer[adc_index] = Get_ADCResult();  // 采集ADC
+  94   2              adc_index++;
+  95   2              
+  96   2              if(adc_index >= N) {
+  97   3                  fft_ready = 1;  // 采集完成
+  98   3                  adc_index = 0;
+  99   3              }
+ 100   2          }
+ 101   1      }
+ 102          
+ 103          /* ================= 定时器0初始化 ================= */
+ 104          void Timer0_Init(void) {  // 100us @44.2368MHz, 10kHz采样率
+ 105   1          AUXR |= 0x80;     // 定时器时钟1T模式
+ 106   1          TMOD &= 0xF0;     // 设置定时器模式
+ 107   1          TL0 = 0xB8;       // 设置定时初始值
+ 108   1          TH0 = 0xEE;       // 设置定时初始值
+ 109   1          TF0 = 0;          // 清除TF0标志
+ 110   1          TR0 = 1;          // 定时器0开始计时
+ 111   1          ET0 = 1;          // 使能定时器0中断
+ 112   1          EA = 1;           // 开启总中断
+ 113   1      }
+ 114          
+ 115          
+ 116          /* ================= FFT相关函数 ================= */
+C51 COMPILER V9.54   MAIN                                                                  02/06/2026 20:50:30 PAGE 3   
+
+ 117          // 比特反转重排
+ 118          void bit_reverse(void) {
+ 119   1          unsigned int i, j, k;
+ 120   1          float temp_real, temp_imag;
+ 121   1          
+ 122   1          j = 0;
+ 123   1          for(i = 0; i < N-1; i++) {
+ 124   2              if(i < j) {
+ 125   3                  temp_real = fft_real[i];
+ 126   3                  temp_imag = fft_imag[i];
+ 127   3                  fft_real[i] = fft_real[j];
+ 128   3                  fft_imag[i] = fft_imag[j];
+ 129   3                  fft_real[j] = temp_real;
+ 130   3                  fft_imag[j] = temp_imag;
+ 131   3              }
+ 132   2              k = N >> 1;
+ 133   2              while(k <= j) {
+ 134   3                  j -= k;
+ 135   3                  k >>= 1;
+ 136   3              }
+ 137   2              j += k;
+ 138   2          }
+ 139   1      }
+ 140          
+ 141          // FFT计算
+ 142          void fft_compute(void) {
+ 143   1          int m, k, j, i;
+ 144   1          float angle;
+ 145   1          float wn_real, wn_imag, w_real, w_imag;
+ 146   1          float t_real, t_imag, u_real, u_imag;
+ 147   1        float temp;
+ 148   1          
+ 149   1          bit_reverse();
+ 150   1          
+ 151   1          for(m = 2; m <= N; m <<= 1) {
+ 152   2              angle = -2.0f * PI / m;
+ 153   2              wn_real = cos(angle);
+ 154   2              wn_imag = sin(angle);
+ 155   2              
+ 156   2              for(k = 0; k < N; k += m) {
+ 157   3                  w_real = 1.0f;
+ 158   3                  w_imag = 0.0f;
+ 159   3                  
+ 160   3                  for(j = 0; j < m/2; j++) {
+ 161   4                      i = k + j;
+ 162   4                      u_real = fft_real[i];
+ 163   4                      u_imag = fft_imag[i];
+ 164   4                      
+ 165   4                      t_real = w_real * fft_real[i + m/2] - w_imag * fft_imag[i + m/2];
+ 166   4                      t_imag = w_real * fft_imag[i + m/2] + w_imag * fft_real[i + m/2];
+ 167   4                      
+ 168   4                      fft_real[i] = u_real + t_real;
+ 169   4                      fft_imag[i] = u_imag + t_imag;
+ 170   4                      fft_real[i + m/2] = u_real - t_real;
+ 171   4                      fft_imag[i + m/2] = u_imag - t_imag;
+ 172   4                      
+ 173   4                      temp = w_real;
+ 174   4                      w_real = w_real * wn_real - w_imag * wn_imag;
+ 175   4                      w_imag = temp * wn_imag + w_imag * wn_real;
+ 176   4                  }
+ 177   3              }
+ 178   2          }
+C51 COMPILER V9.54   MAIN                                                                  02/06/2026 20:50:30 PAGE 4   
+
+ 179   1      }
+ 180          
+ 181          // 查找最大幅度频率
+ 182          unsigned int find_max_freq(void) {
+ 183   1          unsigned int i, max_idx = 0;
+ 184   1          float max_mag = 0, mag;
+ 185   1          
+ 186   1          for(i = 1; i < Search_Freq ; i++) {  // 从1开始跳过直流分量
+ 187   2              mag = fft_real[i] * fft_real[i] + fft_imag[i] * fft_imag[i];
+ 188   2              if(mag > max_mag) {
+ 189   3                  max_mag = mag;
+ 190   3                  max_idx = i;
+ 191   3            max_power = max_mag/2000;
+ 192   3              }
+ 193   2          }
+ 194   1          
+ 195   1          // 计算频率: 索引 * 采样率/N
+ 196   1          return (unsigned int)(max_idx * SAMPLING_RATE / N);
+ 197   1      }
+ 198          
+ 199          // 准备FFT数据
+ 200          void prepare_fft_data(void) {
+ 201   1          unsigned int i;
+ 202   1          float sum = 0;
+ 203   1        float avg;
+ 204   1          
+ 205   1          // 计算平均值（直流分量）
+ 206   1          for(i = 0; i < N; i++) {
+ 207   2              sum += adc_buffer[i];
+ 208   2          }
+ 209   1          avg = sum / N;
+ 210   1          
+ 211   1          // 填充数据并去直流
+ 212   1          for(i = 0; i < N; i++) {
+ 213   2              fft_real[i] = (float)adc_buffer[i] - avg;
+ 214   2              fft_imag[i] = 0.0f;
+ 215   2          }
+ 216   1      }
+ 217          
+ 218          // 更新能量窗
+ 219          void update_energy_window(void) {
+ 220   1          static unsigned int i;
+ 221   1          unsigned int all_quiet = 1;
+ 222   1          
+ 223   1          // 1. 将当前能量存入窗
+ 224   1          energy_window[energy_window_index] = max_power;
+ 225   1          
+ 226   1          // 2. 更新窗索引
+ 227   1          energy_window_index = (energy_window_index + 1) % ENERGY_WINDOW_SIZE;
+ 228   1          
+ 229   1          // 3. 检查是否连续三个窗口都小于阈值
+ 230   1          for(i = 0; i < ENERGY_WINDOW_SIZE; i++) {
+ 231   2              if(energy_window[i] >= QUIET_THRESHOLD) {
+ 232   3                  all_quiet = 0;  // 有一个窗口不安静
+ 233   3                  break;
+ 234   3              }
+ 235   2          }
+ 236   1          
+ 237   1          // 4. 判断是否为安静状态
+ 238   1          is_quiet = all_quiet;
+ 239   1      }
+ 240          
+C51 COMPILER V9.54   MAIN                                                                  02/06/2026 20:50:30 PAGE 5   
+
+ 241          // 更新滞回窗口判断
+ 242          void update_hysteresis_window(void) {
+ 243   1          static unsigned int i;
+ 244   1          unsigned int all_high = 1;    // 是否全高于高阈值
+ 245   1          unsigned int all_low = 1;     // 是否全低于低阈值
+ 246   1          
+ 247   1          // 1. 将当前频率存入滞回窗
+ 248   1          hysteresis_window[hys_window_index] = max_power_freq;
+ 249   1          
+ 250   1          // 2. 更新窗索引
+ 251   1          hys_window_index = (hys_window_index + 1) % HYSTERESIS_WINDOW_SIZE;
+ 252   1          
+ 253   1          // 3. 统计高低阈值情况
+ 254   1          for(i = 0; i < HYSTERESIS_WINDOW_SIZE; i++) {
+ 255   2              if(hysteresis_window[i] < MUSIC_THRESHOLD_HIGH) {
+ 256   3                  all_high = 0;  // 有一个不高于高阈值
+ 257   3              }
+ 258   2              if(hysteresis_window[i] > MUSIC_THRESHOLD_LOW) {
+ 259   3                  all_low = 0;   // 有一个不低于低阈值
+ 260   3              }
+ 261   2          }
+ 262   1          
+ 263   1          // 4. 滞回判断逻辑
+ 264   1          if(all_high) {
+ 265   2              hys_state = 1;  // 连续8个窗频率都大于600，判定为音乐
+ 266   2          } else if(all_low) {
+ 267   2              hys_state = 0;  // 连续8个窗频率都小于400，判定为语音
+ 268   2          }
+ 269   1          // 否则保持当前状态
+ 270   1      }
+ 271          
+ 272          // 执行FFT分析
+ 273          void do_fft_analysis(void) {
+ 274   1          if(fft_ready) {
+ 275   2              fft_ready = 0;  // 清除标志
+ 276   2              
+ 277   2              // 准备数据
+ 278   2              prepare_fft_data();
+ 279   2              
+ 280   2              // 计算FFT
+ 281   2              fft_compute();
+ 282   2              
+ 283   2              // 查找最大频率
+ 284   2              max_power_freq = find_max_freq();
+ 285   2              
+ 286   2              // 更新能量窗
+ 287   2              update_energy_window();
+ 288   2          }
+ 289   1      }
+ 290          
+ 291          // 更新频率窗和统计（在每次FFT计算后调用）
+ 292          void update_frequency_window(void) {
+ 293   1        static unsigned int i;
+ 294   1          // 1. 将当前最大频率存入窗
+ 295   1          freq_window[window_index] = max_power_freq;
+ 296   1          
+ 297   1          // 2. 更新窗索引
+ 298   1          window_index = (window_index + 1) % WINDOW_SIZE;
+ 299   1          
+ 300   1          // 3. 重新统计高频数量(>300Hz)
+ 301   1          high_freq_count = 0;
+ 302   1          for(i = 0; i < WINDOW_SIZE; i++) {
+C51 COMPILER V9.54   MAIN                                                                  02/06/2026 20:50:30 PAGE 6   
+
+ 303   2              if(freq_window[i] > 300) {  // 原有的300Hz阈值
+ 304   3                  high_freq_count++;
+ 305   3              }
+ 306   2          }
+ 307   1          
+ 308   1          // 4. 更新滞回窗口
+ 309   1          update_hysteresis_window();
+ 310   1          
+ 311   1          // 5. 如果滞回状态为音乐，则直接判定为音乐
+ 312   1          if(hys_state) {
+ 313   2              is_music = 1;  // 滞回判断为音乐
+ 314   2          } else {
+ 315   2              // 否则使用原有的比例判断
+ 316   2              if(high_freq_count * 100 > WINDOW_SIZE * MUSIC_RATIO * 100) {
+ 317   3                  is_music = 1;  // 音乐
+ 318   3              } else {
+ 319   3                  is_music = 0;  // 人声
+ 320   3              }
+ 321   2          }
+ 322   1      }
+ 323          
+ 324          void Basic_show()
+ 325          {
+ 326   1        OLED_P8x16Str(0, 0, "Wave:", 5);
+ 327   1          OLED_P8x16Str(0, 2, "      Hz", 8);
+ 328   1        OLED_P8x16Str(0, 4, "      Power", 11);
+ 329   1      }
+ 330          
+ 331          /* ================= 初始化能量窗 ================= */
+ 332          void init_energy_window(void) {
+ 333   1          unsigned int i;
+ 334   1          for(i = 0; i < ENERGY_WINDOW_SIZE; i++) {
+ 335   2              energy_window[i] = 0;  // 初始化为0
+ 336   2          }
+ 337   1          is_quiet = 1;  // 初始状态设为安静
+ 338   1      }
+ 339          
+ 340          /* ================= 初始化滞回窗 ================= */
+ 341          void init_hysteresis_window(void) {
+ 342   1          unsigned int i;
+ 343   1          for(i = 0; i < HYSTERESIS_WINDOW_SIZE; i++) {
+ 344   2              hysteresis_window[i] = 0;  // 初始化为0
+ 345   2          }
+ 346   1          hys_state = 0;  // 初始状态为语音
+ 347   1      }
+ 348          
+ 349          void LED_Color(unsigned char num) {
+ 350   1          if(num == 1)
+ 351   1          {
+ 352   2            LED_R = 1;
+ 353   2            LED_G = 0;
+ 354   2            LED_B = 0;
+ 355   2          }
+ 356   1          else if(num == 2)
+ 357   1          {
+ 358   2            LED_R = 0;
+ 359   2            LED_G = 1;
+ 360   2            LED_B = 0;
+ 361   2          }
+ 362   1          else
+ 363   1          {
+ 364   2            LED_R = 0;
+C51 COMPILER V9.54   MAIN                                                                  02/06/2026 20:50:30 PAGE 7   
+
+ 365   2            LED_G = 0;
+ 366   2            LED_B = 1;
+ 367   2          }
+ 368   1      }
+ 369          
+ 370          void mode_choose(void)
+ 371          {
+ 372   1        if(Key_Read() == 1 )
+ 373   1        {
+ 374   2          Search_Freq = N/2;
+ 375   2          OLED_P8x16Str(0, 6, "            1", 13);
+ 376   2        }
+ 377   1      
+ 378   1        else if(Key_Read() == 2 )
+ 379   1        {
+ 380   2          Search_Freq = N/5;
+ 381   2          OLED_P8x16Str(0, 6, "            2", 13);
+ 382   2        }
+ 383   1      }
+ 384          
+ 385          
+ 386          void Timer1_Isr(void) interrupt 3
+ 387          {
+ 388   1          if((++Key_Slow_Down)==10)
+ 389   1          { 
+ 390   2            mode_choose();
+ 391   2            Key_Slow_Down=0;
+ 392   2          }
+ 393   1      }
+ 394          
+ 395          void Timer1_Init(void)    //10毫秒@44.2368MHz
+ 396          {
+ 397   1        AUXR &= 0xBF;     //定时器时钟12T模式
+ 398   1        TMOD &= 0x0F;     //设置定时器模式
+ 399   1        TL1 = 0x00;       //设置定时初始值
+ 400   1        TH1 = 0x70;       //设置定时初始值
+ 401   1        TF1 = 0;        //清除TF1标志
+ 402   1        TR1 = 1;        //定时器1开始计时
+ 403   1        ET1 = 1;        //使能定时器1中断
+ 404   1      }
+ 405          
+ 406          void Wave_judge(void)
+ 407          {
+ 408   1        if(Search_Freq == N/2)
+ 409   1        {
+ 410   2          if(max_power>=600 && max_power<=800)
+ 411   2            OLED_P8x16Str(0, 0, "        square  ", 16);
+ 412   2          if(max_power>=200 && max_power<=300)
+ 413   2            OLED_P8x16Str(0, 0, "        sine    ", 16);
+ 414   2          if(max_power>=100 && max_power<200)
+ 415   2            OLED_P8x16Str(0, 0, "        sawtooth", 16);
+ 416   2        }
+ 417   1      }
+ 418          
+ 419          /* ================= 主函数 ================= */
+ 420          void main(void) {
+ 421   1        
+ 422   1          //P7口设为强推挽输出
+ 423   1          P7M1 = 0x00;
+ 424   1          P7M0 = 0xFF;
+ 425   1        
+ 426   1          P7=0x00;
+C51 COMPILER V9.54   MAIN                                                                  02/06/2026 20:50:30 PAGE 8   
+
+ 427   1          Timer0_Init();  // 初始化定时器
+ 428   1          ADC_Init();     // 初始化ADC
+ 429   1          OLED_Init();    // 初始化OLED
+ 430   1          Delay100ms();
+ 431   1          Key_Init();
+ 432   1          OLED_CLS();
+ 433   1          Timer1_Init();
+ 434   1          
+ 435   1          // 初始化能量窗
+ 436   1          init_energy_window();
+ 437   1          // 初始化滞回窗
+ 438   1          init_hysteresis_window();
+ 439   1          
+ 440   1          Basic_show();
+ 441   1          
+ 442   1          while(1) {
+ 443   2      
+ 444   2              do_fft_analysis();  // 执行FFT分析
+ 445   2              
+ 446   2              // 更新频率窗
+ 447   2              update_frequency_window();
+ 448   2              
+ 449   2              // 判断是否安静
+ 450   2              if(is_quiet) {  // 连续三个窗能量小于100
+ 451   3                  fresh = 1;
+ 452   3                  OLED_P8x16Str(0, 2, "  --", 4);
+ 453   3                  OLED_P8x16Str(0, 6, "     Quiet  ", 12);
+ 454   3                  LED_Color(2);
+ 455   3              } else {
+ 456   3                  fresh = 0;
+ 457   3                  // 有声音，判断类型
+ 458   3                  if(is_music) {
+ 459   4                      OLED_P8x16Str(40, 6, " Music   ", 9);
+ 460   4                      LED_Color(1);
+ 461   4                  } else {
+ 462   4                      OLED_P8x16Str(40, 6, " Voice   ", 9);
+ 463   4                      LED_Color(3);
+ 464   4                  }
+ 465   3                  Basic_show();
+ 466   3              }
+ 467   2              
+ 468   2              // 显示频率
+ 469   2              if(fresh == 0) {
+ 470   3                  freq_s = max_power_freq/100*100;
+ 471   3                  
+ 472   3                  OLED_ShowUInt(0, 2, max_power_freq);
+ 473   3                  if(Search_Freq == N/2)
+ 474   3                  {
+ 475   4                    Wave_judge();
+ 476   4                    OLED_ShowUInt(0, 2, freq_s);
+ 477   4                  }
+ 478   3              }
+ 479   2              
+ 480   2              OLED_ShowUInt(0, 4, max_power);
+ 481   2          }
+ 482   1      }
+
+
+MODULE INFORMATION:   STATIC OVERLAYABLE
+   CODE SIZE        =   4530    ----
+   CONSTANT SIZE    =    144    ----
+   XDATA SIZE       =   2487    ----
+C51 COMPILER V9.54   MAIN                                                                  02/06/2026 20:50:30 PAGE 9   
+
+   PDATA SIZE       =   ----    ----
+   DATA SIZE        =   ----    ----
+   IDATA SIZE       =   ----    ----
+   BIT SIZE         =      3    ----
+END OF MODULE INFORMATION.
+
+
+C51 COMPILATION COMPLETE.  0 WARNING(S),  0 ERROR(S)
